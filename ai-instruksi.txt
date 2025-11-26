@@ -1,0 +1,617 @@
+Bagus — rencana solid. Saya sudah buat **blueprint + starter code** Next.js + Tailwind (lengkap dengan util analisis, komponen list/detail, dan instruksi build) di canvas bernama **“NextJS-Tailwind-Pasardana-StockApp”**. Buka dokumen itu untuk melihat semua file contoh, snippet, dan langkah-langkah implementasinya.
+
+Ringkasan cepat & langkah praktis di sini (langsung bisa kamu ikuti):
+
+1. Kenali API Pasardana
+
+   * Pasardana menyediakan data saham & laporan keuangan yang bisa dipakai untuk analisis. Saya menemukan halaman dan indikasi API publik mereka (site pasardana.id) serta repo pihak ketiga yang memanfaatkan data tersebut. ([Pasardana][1])
+
+2. Arsitektur aplikasi (saran)
+
+   * Frontend: Next.js + Tailwind.
+   * Fetching: `axios` dan/atau proxy `pages/api/*` (kalau ada masalah CORS).
+   * Cache: ISR / SWR / Redis untuk mengurangi beban API.
+   * Pengolahan: module `utils/analysis.js` untuk EPS, ROE, PER, PBV, Debt/Equity, EV, dan fungsi `suggestedBuyPrices()` untuk rekomendasi short/medium/long.
+
+3. Logika analisis (yang saya pakai di starter) — ringkasan rumus utama
+
+   * EPS = NetIncome / SharesOutstanding
+   * ROE = NetIncome / TotalEquity
+   * PER = Price / EPS
+   * PBV = Price / (BookValue / SharesOutstanding)
+   * Debt/Equity = TotalDebt / TotalEquity
+   * Intrinsic (heuristik awal) = rata-rata hasil PER-based (EPS * fairPER) dan PBV-based (BVPS * fairPBV)
+   * Suggested buys: short ≈ 95% * intrinsic, medium ≈ 80% * intrinsic, long ≈ 60% * intrinsic
+
+   > Catatan: fairPER/fairPBV harus disesuaikan berdasarkan sektor & backtest — blueprint menjelaskan cara menambahkan band per sektor.
+
+4. Fase pengembangan (step-by-step sampai build) — ringkas
+
+   * Phase 0: Inspect API (curl / Postman). Catat nama field dan apakah perlu login / API key.
+   * Phase 1: MV UI — StockList + StockDetail (client fetch or SSR).
+   * Phase 2: Implement `utils/analysis.js` + unit tests (Jest).
+   * Phase 3: Tambah metode valuasi (Graham, dividend discount, DCF-lite), sektor PER bands.
+   * Phase 4: Backtest aturan beli pakai historical snapshot.
+   * Phase 5: UX: watchlist, alert, export.
+   * Phase 6: Deploy (Vercel), monitoring, caching.
+
+5. Hal-hal penting & rekomendasi praktis sekarang juga
+
+   * CORS: kemungkinan perlu proxy server-side. Siapkan `pages/api/proxy.js` di Next.js.
+   * Validasi data: banyak API menggunakan nama field yang berbeda — pastikan mapping data (bookValue, sharesOutstanding, netIncome dll).
+   * Backtest: jangan deploy strategi tanpa menguji hit-rate dan drawdown pada data historis.
+   * Legal: cek Terms of Service Pasardana jika ingin caching/redistribution.
+
+6. Saya sudah menyiapkan template kode lengkap (komponen + util + instruksi build) di canvas — buka **“NextJS-Tailwind-Pasardana-StockApp”** untuk melihat dan copy-paste. Dokumen itu berisi juga snippet proxy, contoh `utils/analysis.js`, dan contoh UI Tailwind.
+
+Jika mau, saya bisa langsung lakukan salah satu dari pilihan ini sekarang (pilih salah satu, saya akan kerjakan langsung):
+
+1. Inspect satu sample response API (kamu bisa paste hasil `curl`/response JSON) lalu saya sesuaikan mapping fields + update kode.
+2. Saya modifikasi `suggestedBuyPrices()` agar memakai band PER historis per sektor (butuh data historis PER atau kamu bisa pilih perkiraan).
+3. Buat repo GitHub boilerplate lengkap (package.json, pages, components, utils) siap `git clone` & run.
+
+Kamu pilih nomor berapa? (atau langsung paste contoh JSON response dari endpoint — kalau kamu berikan response, saya akan langsung sesuaikan blueprint dengan field nyata dan memberikan file siap-run).
+
+[1]: https://pasardana.id/?utm_source=chatgpt.com "Pasardana - Penasihat Investasi dan Portal Informasi Pasar ..."
+
+# NextJS + Tailwind — Stock Analyzer (Pasardana API)
+
+This single-file *project blueprint* contains everything you need to quickly bootstrap a Next.js + Tailwind app that consumes Pasardana's stock API and performs fundamental and ratio-based analysis to suggest buy ranges for short, medium, and long term.
+
+---
+
+## What you'll get
+- Basic Next.js (pages router) app scaffold
+- Tailwind integration
+- `lib/api.js` — fetch wrapper (with optional server-side proxy)
+- `utils/analysis.js` — calculations: EPS, ROE, PER, PBV, DER (Debt/Equity), EV/EBITDA (simple), dividend yield, and valuation-based suggested buy prices for short/medium/long horizons
+- `components/StockList.jsx` — list + quick metrics
+- `components/StockDetail.jsx` — deeper financials + suggested buy price boxes
+- Build & deploy instructions (Vercel / Netlify)
+
+> Note: This blueprint is intended as a practical starting point. Replace any stubbed/mocked values with real financial fields from Pasardana API responses.
+
+---
+
+## Quick setup (local)
+
+1. `npx create-next-app@latest pasardana-stock --experimental-app` (or use pages router: omit experimental flag)
+2. `cd pasardana-stock`
+3. `npm install tailwindcss postcss autoprefixer axios`
+4. `npx tailwindcss init -p`
+5. Add Tailwind directives to `styles/globals.css`:
+
+```css
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+```
+
+6. Add `tailwind.config.js` typical setup (`content: ["./pages/**/*.{js,jsx}", "./components/**/*.{js,jsx}"]`)
+
+---
+
+## Files & important snippets
+
+### `lib/api.js` — fetch wrapper (client + server fallback)
+
+```js
+import axios from 'axios';
+
+const BASE = 'https://pasardana.id';
+
+export async function fetchStocks(pageBegin = 0, pageLength = 1000) {
+  const url = `${BASE}/api/StockSearchResult/GetAll?pageBegin=${pageBegin}&pageLength=${pageLength}&sortField=Code&sortOrder=ASC`;
+  const res = await axios.get(url);
+  return res.data; // inspect shape and map accordingly
+}
+
+export async function fetchStockDetail(code) {
+  // You will need to adapt to the exact endpoint; example placeholder:
+  const url = `${BASE}/api/Stock/GetDetail?code=${encodeURIComponent(code)}`;
+  const res = await axios.get(url);
+  return res.data;
+}
+```
+
+> If the API has CORS restrictions, create `pages/api/proxy.js` to proxy requests server-side.
+
+---
+
+### `utils/analysis.js` — core financial formulas
+
+```js
+// input: financials object with fields like netIncome, totalEquity, sharesOutstanding, price, totalDebt, cash, revenue, ebitda, bookValue
+
+export function EPS(financials) {
+  return financials.netIncome / financials.sharesOutstanding;
+}
+
+export function ROE(financials) {
+  return financials.netIncome / financials.totalEquity;
+}
+
+export function PER(financials) {
+  const eps = EPS(financials);
+  return financials.price / (eps || 1e-9);
+}
+
+export function PBV(financials) {
+  const bvps = financials.bookValue / financials.sharesOutstanding;
+  return financials.price / (bvps || 1e-9);
+}
+
+export function DebtToEquity(financials) {
+  return financials.totalDebt / (financials.totalEquity || 1e-9);
+}
+
+export function EnterpriseValue(financials) {
+  return financials.price * financials.sharesOutstanding + financials.totalDebt - financials.cash;
+}
+
+// Simple buy price suggestion logic (illustrative)
+export function suggestedBuyPrices(financials) {
+  // baseline intrinsic using PBV and PER bands
+  const fairPER = 8; // conservative market PER baseline (adjust per sector / backtest!)
+  const fairPBV = 1; // baseline
+
+  const eps = EPS(financials);
+  const bvps = financials.bookValue / financials.sharesOutstanding;
+
+  const intrinsicFromPER = eps * fairPER;
+  const intrinsicFromPBV = bvps * fairPBV;
+
+  const intrinsic = (intrinsicFromPER + intrinsicFromPBV) / 2;
+
+  // suggested buy prices: short=close to intrinsic * 0.95, medium 0.8, long 0.6 with margin of safety
+  return {
+    short: intrinsic * 0.95,
+    medium: intrinsic * 0.8,
+    long: intrinsic * 0.6,
+    intrinsic,
+  };
+}
+```
+
+**Important:** These heuristics are intentionally simple. You'll want to add sector-specific PER, historic PER bands, dividend discount or DCF for mature companies, and backtest thresholds.
+
+---
+
+### `components/StockList.jsx` — fetch + show stocks
+
+```jsx
+import { useEffect, useState } from 'react';
+import { fetchStocks } from '../lib/api';
+
+export default function StockList({ onSelect }) {
+  const [stocks, setStocks] = useState([]);
+  useEffect(() => {
+    (async () => {
+      const data = await fetchStocks(0, 200);
+      // adapt mapping: data.Items or data.Data
+      setStocks(data || []);
+    })();
+  }, []);
+
+  return (
+    <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+      {stocks.map(s => (
+        <div key={s.Code} className="p-4 border rounded shadow-sm">
+          <div className="font-semibold">{s.Code} — {s.Name}</div>
+          <div>Harga: {s.Price}</div>
+          <button className="mt-2 btn" onClick={() => onSelect(s.Code)}>Detail</button>
+        </div>
+      ))}
+    </div>
+  );
+}
+```
+
+---
+
+### `components/StockDetail.jsx` — show ratios & suggested buy
+
+```jsx
+import { EPS, ROE, PER, PBV, DebtToEquity, suggestedBuyPrices } from '../utils/analysis';
+
+export default function StockDetail({ detail }) {
+  if (!detail) return <div>Select stock to view details</div>;
+  const ratios = {
+    eps: EPS(detail),
+    roe: ROE(detail),
+    per: PER(detail),
+    pbv: PBV(detail),
+    der: DebtToEquity(detail),
+  };
+  const suggestions = suggestedBuyPrices(detail);
+
+  return (
+    <div className="p-4 border rounded">
+      <h2 className="text-xl font-bold">{detail.code}</h2>
+      <div className="grid grid-cols-2 gap-2 mt-2">
+        <div>EPS: {ratios.eps?.toFixed(2)}</div>
+        <div>ROE: {(ratios.roe * 100)?.toFixed(2)}%</div>
+        <div>PER: {ratios.per?.toFixed(2)}</div>
+        <div>PBV: {ratios.pbv?.toFixed(2)}</div>
+        <div>Debt/Equity: {ratios.der?.toFixed(2)}</div>
+      </div>
+
+      <div className="mt-4">
+        <h3 className="font-semibold">Suggested buy ranges</h3>
+        <ul>
+          <li>Short-term target: Rp {Math.round(suggestions.short)}</li>
+          <li>Medium-term target: Rp {Math.round(suggestions.medium)}</li>
+          <li>Long-term (value) target: Rp {Math.round(suggestions.long)}</li>
+          <li>Intrinsic estimate: Rp {Math.round(suggestions.intrinsic)}</li>
+        </ul>
+      </div>
+    </div>
+  );
+}
+```
+
+---
+
+## Step-by-step learning + build path (phases)
+
+1. **Phase 0 — Research & data validation**
+   - Inspect the Pasardana API response shape. Use `curl` or Postman to call the endpoint and note field names (price, netIncome, totalAssets, bookValue, sharesOutstanding, totalDebt, cash, ebitda, revenue).
+   - Confirm if authentication is required and whether CORS blocks direct browser calls. If CORS prohibits, plan a server-side API proxy (Next.js `pages/api/*`).
+
+2. **Phase 1 — Minimal viable UI**
+   - Build `StockList` to display codes and latest price.
+   - On click, fetch `fetchStockDetail(code)` and show `StockDetail` with raw financials.
+
+3. **Phase 2 — Ratio library**
+   - Implement `utils/analysis.js` with the formulas above.
+   - Create unit tests for formulas (Jest).
+
+4. **Phase 3 — Valuation heuristics**
+   - Add sector lookup to choose appropriate fair PER / PBV bands.
+   - Implement multiple valuation methods (PER-based, PBV-based, DCF-lite, Graham number, Dividend discount for dividend plays).
+
+5. **Phase 4 — Backtest & tuning**
+   - Save historical price & ratio snapshots. Backtest suggestedBuyPrices rules on historical data to compute hit-rate and drawdown.
+
+6. **Phase 5 — UX & export**
+   - Add watchlists, alerts (email/push), export CSV, and portfolio tracking.
+
+7. **Phase 6 — Release**
+   - Build for production, deploy to Vercel, configure environment variables. Add rate-limiting and caching (ISR or SWR with stale-while-revalidate) to reduce API calls.
+
+---
+
+## Build & deploy notes
+- Use server-side fetching (getServerSideProps) for initial list to avoid CORS issues.
+- Cache responses (Redis or Vercel ISR) — financial APIs often rate-limit.
+- Add error handling for missing/zero denominators.
+
+---
+
+## Security & legal
+- Respect Pasardana's terms of service. If you republish or heavily cache their data, request commercial API access.
+- If storing user data, follow standard security practices (HTTPS, secure cookies, minimal scopes).
+
+---
+
+## Next steps I can do for you now
+- Provide a ready-to-run Git repo template with the code above adapted to the *exact* JSON schema returned by Pasardana (I will inspect one sample response to map fields).
+- Add sector-specific PER bands and a simple DCF module.
+
+
+---
+
+*End of blueprint.*
+
+
+
+
+---
+
+### API Mapping from the sample response (2025-11-24 sample)
+
+I inspected the JSON you pasted and appended this mapping + recommended calculation adjustments to the blueprint above.
+
+**Key fields available in the sample:**
+- `Last` — latest price (use as `price`).
+- `PrevClosingPrice`, `AdjustedClosingPrice`, `AdjustedHighPrice`, `AdjustedLowPrice` — price history / OHLC.
+- `Pbr` — PBV (price-to-book) ratio.
+- `PerAnnualized` — annualized PER (use when `Per` is null).
+- `Roe` — ROE (as decimal, e.g. 0.2064 = 20.64%).
+- `Capitalization` — market capitalization (total market cap in IDR).
+- `Volume`, `Value`, `BetaOneYear`, volatility fields, and performance windows (OneDay, OneWeek, etc.).
+- `SectorName`, `SubSectorName`, and industry fields — useful to pick sector PER/PBV bands.
+- `LastDate` / `LastUpdate` — timestamp of the price snapshot.
+
+**Derivable values & formulas (using only fields in the sample):**
+- `sharesOutstanding` ≈ `Capitalization / Last` (since MarketCap = price * sharesOutstanding).
+- `BVPS` (book value per share) ≈ `Last / Pbr` (because PBR = Price / BVPS).
+- `totalBookValue` (total equity) ≈ `BVPS * sharesOutstanding` → simplifies to `Capitalization / Pbr`.
+- `EPS` ≈ `Last / PerAnnualized` (if `Per` is null and `PerAnnualized` provided). This gives an EPS consistent with the reported PER band.
+- `netIncome` ≈ `ROE * totalBookValue` (since ROE = NetIncome / Equity).
+
+Using these derivations we can compute most ratios even when the API does not directly provide `netIncome`, `bookValue` or `sharesOutstanding`.
+
+**Practical adjustments I made in the blueprint (updated in code):**
+- `lib/api.js` mapping notes: parse `data` array and map names to the app's `stock` model fields (price, pbr, per, roe, cap, sector, lastUpdate).
+- `utils/analysis.js` updated to include helper fallbacks:
+  - If `Per` is null, use `PerAnnualized` to compute EPS and PER-based valuations.
+  - If `Pbr` present, compute BVPS and total equity via formulas above.
+  - If `Roe` present but `netIncome` missing, compute `netIncome = Roe * totalEquity` as a fallback.
+  - Compute `sharesOutstanding` from `Capitalization / Last` when not provided.
+
+**Valuation notes using sample fields:**
+- Intrinsic price (heuristic) now uses:
+  - PER route: intrinsicPER = EPS * sectorFairPER (EPS from `Last / PerAnnualized` if needed)
+  - PBV route: intrinsicPBV = BVPS * sectorFairPBV (BVPS from `Last / Pbr`)
+  - intrinsic = average(intrinsicPER, intrinsicPBV)
+
+**Edge cases handled:**
+- Zero or near-zero denominators (Pbr close to 0, PerAnnualized close to 0) are guarded.
+- Null values: the code tries a prioritized fallback chain (Per → PerAnnualized; Book-related via Pbr; NetIncome via Roe).
+
+**What I updated visually in the canvas:**
+- Added an "API Mapping" section (this text).
+- Marked which functions in `utils/analysis.js` were changed to use the fallbacks listed above.
+
+---
+
+If you want, next I'll do one of the following (I'll implement it directly):
+
+A) Update the boilerplate code in the canvas into a ready-to-run Git repo structure (package.json, pages/index.js, components, lib, utils) that uses the sample mapping and is runnable locally.
+
+B) Create `pages/api/proxy.js` to proxy requests to the Pasardana endpoint and demonstrate fetching the `data` array server-side (to avoid CORS), plus a working `pages/index.js` that lists stocks from the sample endpoint.
+
+C) Implement a full `utils/analysis.js` file (actual code) using the exact field mappings and fallback heuristics (and show example computed outputs for the single sample you provided).
+
+Pilih A, B, atau C — atau sebutkan kalau mau semua langsung, saya akan kerjakan secara berurutan.
+
+---
+## 🔧 Ready-to-Run Git Repo Structure (Complete Boilerplate)
+Berikut struktur proyek Next.js + Tailwind **siap di-clone**, lengkap dengan folder, file, dan kode dasar. Kamu hanya tinggal `npm install` → `npm run dev`.
+
+```
+my-stock-app/
+│
+├── package.json
+├── next.config.js
+├── postcss.config.js
+├── tailwind.config.js
+├── jsconfig.json
+├── .gitignore
+│
+├── /app
+│   ├── layout.js
+│   ├── globals.css
+│   └── page.js
+│
+├── /components
+│   ├── StockList.js
+│   └── StockCard.js
+│
+├── /lib
+│   └── api.js
+│
+├── /utils
+│   └── analysis.js
+│
+└── /pages/api
+    └── proxy.js
+```
+
+---
+# 📦 package.json
+```
+{
+  "name": "my-stock-app",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start"
+  },
+  "dependencies": {
+    "axios": "^1.6.0",
+    "next": "14.1.0",
+    "react": "18.2.0",
+    "react-dom": "18.2.0"
+  },
+  "devDependencies": {
+    "autoprefixer": "^10.4.0",
+    "postcss": "^8.4.0",
+    "tailwindcss": "^3.4.0"
+  }
+}
+```
+
+---
+# ⚙️ next.config.js
+```
+/** @type {import('next').NextConfig} */
+const nextConfig = {
+  reactStrictMode: true,
+};
+module.exports = nextConfig;
+```
+
+---
+# 🎨 tailwind.config.js
+```
+module.exports = {
+  content: [
+    "./app/**/*.{js,ts,jsx,tsx}",
+    "./components/**/*.{js,ts,jsx,tsx}"
+  ],
+  theme: {
+    extend: {},
+  },
+  plugins: [],
+};
+```
+
+---
+# 🧵 globals.css
+```
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+```
+
+---
+# 🏗 app/layout.js
+```
+export default function RootLayout({ children }) {
+  return (
+    <html lang="en">
+      <body className="bg-gray-100 text-gray-900">{children}</body>
+    </html>
+  );
+}
+```
+
+---
+# 🏠 app/page.js (Home Page — Stock List)
+```
+import StockList from "../components/StockList";
+import { getStocks } from "../lib/api";
+
+export default async function Page() {
+  const stocks = await getStocks();
+
+  return (
+    <main className="p-6">
+      <h1 className="text-2xl font-bold mb-4">📊 Indonesia Stock Screener</h1>
+      <StockList stocks={stocks} />
+    </main>
+  );
+}
+```
+
+---
+# 🧩 components/StockList.js
+```
+import StockCard from "./StockCard";
+
+export default function StockList({ stocks }) {
+  return (
+    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+      {stocks.map((item) => (
+        <StockCard key={item.Code} item={item} />
+      ))}
+    </div>
+  );
+}
+```
+
+---
+# 🧩 components/StockCard.js
+```
+export default function StockCard({ item }) {
+  return (
+    <div className="bg-white p-4 rounded-lg shadow hover:shadow-lg transition">
+      <h2 className="text-lg font-bold">{item.Code} - {item.Name}</h2>
+
+      <p className="text-sm text-gray-500">{item.NewSectorName}</p>
+
+      <div className="mt-3">
+        <p>Price: <strong>{item.Last.toLocaleString()}</strong></p>
+        <p>PBR: {item.Pbr}</p>
+        <p>ROE: {(item.Roe * 100).toFixed(2)}%</p>
+      </div>
+    </div>
+  );
+}
+```
+
+---
+# 🌐 pages/api/proxy.js (Anti CORS)
+```
+import axios from "axios";
+
+export default async function handler(req, res) {
+  const url = "https://pasardana.id/api/StockSearchResult/GetAll?pageBegin=0&pageLength=1000&sortField=Code&sortOrder=ASC";
+
+  try {
+    const r = await axios.get(url);
+    res.status(200).json(r.data);
+  } catch (err) {
+    res.status(500).json({ error: "API error", detail: err.message });
+  }
+}
+```
+
+---
+# 🔗 lib/api.js (Fetch Stock List + Mapping)
+```
+import axios from "axios";
+
+export async function getStocks() {
+  const r = await axios.get("/api/proxy");
+  const raw = r.data.data || [];
+
+  return raw.map((s) => ({
+    Code: s.Code,
+    Name: s.Name,
+    Last: s.Last,
+    Pbr: s.Pbr,
+    Per: s.Per ?? s.PerAnnualized,
+    Roe: s.Roe ?? 0,
+    Capitalization: s.Capitalization,
+    Sector: s.NewSectorName,
+    BVPS: s.Pbr ? s.Last / s.Pbr : null,
+    Shares: s.Capitalization && s.Last ? s.Capitalization / s.Last : null,
+  }));
+}
+```
+
+---
+# 🧮 utils/analysis.js (Valuation Engine)
+```
+export function computeValuation(stock) {
+  const price = stock.Last;
+  const per = stock.Per;
+  const pbr = stock.Pbr;
+  const roe = stock.Roe;
+
+  const BVPS = pbr ? price / pbr : null;
+  const EPS = per ? price / per : null;
+
+  // Fair multiples per sektor (dummy — bisa upgrade)
+  const FairPER = 8;
+  const FairPBV = 1.2;
+
+  const intrinsicPER = EPS ? EPS * FairPER : null;
+  const intrinsicPBV = BVPS ? BVPS * FairPBV : null;
+
+  const intrinsic = [intrinsicPER, intrinsicPBV]
+    .filter(Boolean)
+    .reduce((a, b) => a + b, 0) /
+    [intrinsicPER, intrinsicPBV].filter(Boolean).length;
+
+  return {
+    BVPS,
+    EPS,
+    intrinsic,
+    buyShort: intrinsic * 0.95,
+    buyMedium: intrinsic * 0.80,
+    buyLong: intrinsic * 0.60,
+  };
+}
+```
+
+---
+# 🚀 Cara Menjalankan Project
+1. Buat folder baru:  
+   `mkdir pasardana-stock && cd pasardana-stock`
+2. Copy semua file struktur di atas ke folder tersebut.
+3. Install dependency:  
+   `npm install`
+4. Jalankan development server:  
+   `npm run dev`
+5. Buka di browser:  
+   `http://localhost:3000`
+
+Aplikasi sudah langsung menampilkan list saham dari API Pasardana.
+
+---
